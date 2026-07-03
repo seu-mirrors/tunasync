@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	. "github.com/tuna/tunasync/internal"
 )
@@ -15,7 +16,31 @@ import (
 const (
 	_errorKey = "error"
 	_infoKey  = "message"
+
+	_metricsRateLimit = 1 * time.Second // Minimum interval between /metrics scrapes
 )
+
+// rateLimiterMiddleware returns gin middleware that limits requests to once per minInterval
+func rateLimiterMiddleware(minInterval time.Duration) gin.HandlerFunc {
+	var mu sync.Mutex
+	var lastRequest time.Time
+
+	return func(c *gin.Context) {
+		mu.Lock()
+		now := time.Now()
+		if now.Sub(lastRequest) < minInterval {
+			mu.Unlock()
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				_errorKey: fmt.Sprintf("Rate limit exceeded, try again in %s", minInterval),
+			})
+			c.Abort()
+			return
+		}
+		lastRequest = now
+		mu.Unlock()
+		c.Next()
+	}
+}
 
 var manager *Manager
 
@@ -26,6 +51,7 @@ type Manager struct {
 	adapter    dbAdapter
 	rwmu       sync.RWMutex
 	httpClient *http.Client
+	prom       *prometheusCollector
 }
 
 // GetTUNASyncManager returns the manager from config
@@ -67,6 +93,10 @@ func GetTUNASyncManager(cfg *Config) *Manager {
 		s.setDBAdapter(adapter)
 	}
 
+	// Initialize Prometheus metrics collector
+	s.prom = newPrometheusCollector(s, nil)
+	s.prom.init()
+
 	// common log middleware
 	s.engine.Use(contextErrorLogger)
 
@@ -77,6 +107,8 @@ func GetTUNASyncManager(cfg *Config) *Manager {
 	s.engine.GET("/jobs", s.listAllJobs)
 	// flush disabled jobs
 	s.engine.DELETE("/jobs/disabled", s.flushDisabledJobs)
+	// Prometheus metrics endpoint with rate limiting
+	s.engine.GET("/metrics", rateLimiterMiddleware(_metricsRateLimit), gin.WrapH(promhttp.HandlerFor(s.prom.Registry(), promhttp.HandlerOpts{})))
 
 	// generate robots.txt
 	s.engine.GET("/robots.txt", s.generateRobotsTxt)
